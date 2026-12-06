@@ -196,7 +196,10 @@
         .sw[aria-pressed="true"] { border-color: var(--blue); color: var(--text); }
         .switch { display: flex; justify-content: space-between; align-items: center; min-height: 40px; cursor: pointer; }
         .switch input { width: 18px; height: 18px; accent-color: var(--blue); }
-        .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+        .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; word-break: keep-all; }
+        .area-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 40px; }
+        .area-acts { display: flex; gap: 8px; }
+        .area-acts .btn { flex: 1; }
         .fail-item { padding: 10px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
         .fail-item b { font-weight: 500; }
         .fail-item div { color: var(--muted); font-size: 13px; }
@@ -330,6 +333,10 @@
         <label class="switch">클러스터링<input type="checkbox" id="optCluster"></label>
         <label class="switch">주소 라벨<input type="checkbox" id="optLabel"></label>
         <label class="switch">내 위치 표기<input type="checkbox" id="optTrack"></label>
+        <h3>내 지역</h3>
+        <div class="area-row"><span id="areaText">정하지 않음</span><button class="btn" id="areaClear" hidden>지우기</button></div>
+        <div class="area-acts"><button class="btn" id="areaMine">내 위치로</button><button class="btn" id="areaView">지도 가운데로</button></div>
+        <p class="hint" id="refHint"></p>
         <h3>점검 목록 파일</h3>
         <input type="file" id="excel-file" accept=".xlsx,.xls" aria-describedby="xlsxHint" style="width:100%">
         <p class="hint" id="xlsxHint">A열 상호, B열 주소, C열 색상 코드, D열 인입주 번호</p>
@@ -399,6 +406,7 @@
     var activeColorFilters = new Set([1,2,3,4,5,6,7,8,9,10]); // 보일 색상 코드
     var absentFilter = 'all';            // 'all' | 'yes' | 'no'
     var searchTypeFilter = 'mixed';      // 'mixed' | 'address' | 'pole'
+    var myArea = null;                   // 내 지역 { lat, lng, label }: 내 위치 대신 쓰는 조회 기준
     var sortMode = 'default';            // 'default'(가까운 순/파일 순서) | 'address' | 'pole' | 'title'
     var sortDesc = false;                // true면 내림차순
     var quickSearchKeyword = "";         // 부분 일치 키워드
@@ -449,7 +457,8 @@
             isClusteringOn, isLabelOn, isDistrictOn,
             mapTypeId: currentMapTypeId,
             absentFilter, searchTypeFilter, sortMode, sortDesc,
-            activeColorFilters: Array.from(activeColorFilters)
+            activeColorFilters: Array.from(activeColorFilters),
+            myArea
         };
         localStorage.setItem('kesco_settings', JSON.stringify(settings));
     }
@@ -468,6 +477,7 @@
             sortMode         = s.sortMode         ?? sortMode;
             sortDesc         = s.sortDesc         ?? sortDesc;
             if (s.activeColorFilters) activeColorFilters = new Set(s.activeColorFilters);
+            myArea           = s.myArea           ?? myArea;
         }
         $('optCluster').checked = isClusteringOn;
         $('optLabel').checked   = isLabelOn;
@@ -685,11 +695,22 @@
         return { lat: p.getLat(), lng: p.getLng() };
     }
 
-    /** 정렬 기준이 될 참조 좌표 산출
-     *  내 위치 → 마지막 사이트 좌표 → null 순서로 시도 */
+    /** 지금 보는 지도 가운데. 너무 넓게 보고 있으면(대각선 60km 넘음) 어느 지역인지 알 수 없어 null */
+    function getViewCenter() {
+        var b = map.getBounds(), sw = b.getSouthWest(), ne = b.getNorthEast();
+        if (getDistance(sw.getLat(), sw.getLng(), ne.getLat(), ne.getLng()) > 60) return null;
+        var c = map.getCenter();
+        return { lat: c.getLat(), lng: c.getLng() };
+    }
+
+    /** 인입주 조회 기준 좌표: 같은 번호가 여러 지역에 있을 때 어느 지역인지 고르는 데 쓴다
+     *  내 위치 → 내 지역(설정) → 지도 가운데 → 마지막 사이트 좌표 → null 순서로 시도 */
     function getReferenceCoord() {
         var me = getMyCoord();
         if (me) return me;
+        if (myArea) return { lat: myArea.lat, lng: myArea.lng };
+        var view = getViewCenter();
+        if (view) return view;
         var valids = currentSites.filter(s => s.addrLatLng || s.poleLatLng);
         if (valids.length) {
             var t = valids[valids.length - 1];
@@ -1041,20 +1062,31 @@
        └ 5자리 영문: 2km 칸을 4×4로 나눈 500m 칸, 위 줄부터 ABEF / CDGH / PQWX / RSYZ
        └ 6자리: 500m 칸 안에서 동쪽으로 50m 단위, 7자리: 북쪽으로 50m 단위
        └ 8자리: 일련번호 (위치와 무관)
-       └ 5자리가 숫자인 옛 번호는 규칙이 달라 추정하지 않는다
+       └ 5자리가 숫자인 옛 번호: 같은 2km 칸을 1km 칸 넷으로, 6·7자리는 100m 단위
        계산: 같은 칸(부족하면 이웃 8칸)의 기존 전주로 "칸 안 위치(m) → 위경도"
              변환식을 최소제곱으로 맞추고, 새 번호의 칸 안 위치를 넣는다
     ═══════════════════════════════════════════════════════════ */
-    const POLE_FAR_KM = 30;   // 기준 위치에서 이보다 먼 같은 번호는 다른 지역 것으로 본다
+    const POLE_FAR_KM = 100;  // 같은 번호는 약 200km 간격: 기준 위치에서 이보다 먼 같은 번호는 다른 지역 것으로 본다 (내 지역처럼 대략 잡은 기준도 맞게 고르도록 넉넉히)
     var POLE_COL = { A:0,B:1,E:2,F:3, C:0,D:1,G:2,H:3, P:0,Q:1,W:2,X:3, R:0,S:1,Y:2,Z:3 };
     var POLE_ROW = { A:3,B:3,E:3,F:3, C:2,D:2,G:2,H:2, P:1,Q:1,W:1,X:1, R:0,S:0,Y:0,Z:0 };
 
-    /** 번호 → 2km 칸 번호와 칸 왼쪽 아래에서 잰 위치(m). 규칙에 맞지 않으면 null */
+    /** 번호 → 2km 칸 번호와 칸 왼쪽 아래에서 잰 위치(m). 규칙에 맞지 않으면 null
+        └ 새 번호: 다섯째 글자 500m 칸, 여섯·일곱째 50m 칸
+        └ 옛 번호(모두 숫자): 다섯째 1~4 1km 칸(1 북서, 2 북동, 3 남서, 4 남동), 여섯·일곱째 100m 칸 → old: true */
     function parsePoleGrid(num) {
+        var gx = +num.slice(0, 2), gy = +num.slice(2, 4);
+        if (/^\d{4}[1-4]\d{3}$/.test(num)) {
+            var q = num[4];
+            return {
+                gx, gy, old: true,
+                u: (q === '2' || q === '4' ? 1000 : 0) + (+num[5]) * 100 + 50,
+                v: (q === '1' || q === '2' ? 1000 : 0) + (+num[6]) * 100 + 50
+            };
+        }
         if (!/^\d{4}[A-HP-SW-Z]\d{2}[0-9A-Z]$/.test(num)) return null;
         var L = num[4];
         return {
-            gx: +num.slice(0, 2), gy: +num.slice(2, 4),
+            gx, gy,
             u: POLE_COL[L] * 500 + (+num[5]) * 50 + 25,
             v: POLE_ROW[L] * 500 + (+num[6]) * 50 + 25
         };
@@ -1108,7 +1140,7 @@
      *  성공하면 { lat, lng, errM }, 실패하면 { fail: 이유 } */
     async function estimatePole(num, ref) {
         var g = parsePoleGrid(num);
-        if (!g) return { fail: "옛 번호 방식이라 위치를 추정할 수 없습니다." };
+        if (!g) return { fail: "번호 형식이 달라 위치를 추정할 수 없습니다." };
 
         // 1) 어느 지역의 칸인지 정한다: 같은 번호대 전주 중 기준 위치에 가까운 무리
         var own = (await loadPoleCsv(num.slice(0, 4))).filter(r => parsePoleGrid(r.num));
@@ -1119,29 +1151,32 @@
             anchor = (best && bestKm <= POLE_FAR_KM) ? best : ref;   // 근처에 없으면 새로 생긴 칸으로 보고 기준 위치 주변 이웃 칸을 쓴다
         } else if (own.length) {
             if (own.some(r => getDistance(own[0].lat, own[0].lng, r.lat, r.lng) > POLE_FAR_KM))
-                return { fail: "같은 번호대가 여러 지역에 있습니다. 내 위치를 켜고 다시 조회해 주세요." };
+                return { fail: "같은 번호대가 여러 지역에 있습니다. 내 위치를 켜거나 표시·파일에서 내 지역을 정해 주세요." };
             anchor = own[0];
         } else {
-            return { fail: "주변에 기준이 될 전주가 없습니다. 내 위치를 켜고 다시 조회해 주세요." };
+            return { fail: "주변에 기준이 될 전주가 없습니다. 내 위치를 켜거나 표시·파일에서 내 지역을 정해 주세요." };
         }
 
-        // 2) 기준점 모으기: 같은 칸 → 10개 미만이면 이웃 8칸 (칸 안 위치를 2km씩 옮겨 붙인다)
+        // 2) 기준점 모으기: 같은 칸 → 새 번호 기준점이 10개 미만이면 이웃 8칸 (칸 안 위치를 2km씩 옮겨 붙인다)
         var pts = [];
         function addRows(rows, dx, dy, km) {
             rows.forEach(function(r) {
                 var p = parsePoleGrid(r.num);
                 if (p && getDistance(anchor.lat, anchor.lng, r.lat, r.lng) <= km)
-                    pts.push({ u: p.u + dx * 2000, v: p.v + dy * 2000, lat: r.lat, lng: r.lng });
+                    pts.push({ u: p.u + dx * 2000, v: p.v + dy * 2000, lat: r.lat, lng: r.lng, old: !!p.old });
             });
         }
         addRows(own, 0, 0, 4);
-        if (pts.length < 10) {
+        if (pts.filter(p => !p.old).length < 10) {
             var pad = n => String((n + 100) % 100).padStart(2, '0');
             for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
                 if (!dx && !dy) continue;
                 try { addRows(await loadPoleCsv(pad(g.gx + dx) + pad(g.gy + dy)), dx, dy, 7); } catch(e) {}
             }
         }
+        // 옛 번호 기준점은 100m 칸이라 덜 정확하다: 새 번호 기준점이 5개 이상이면 그것만 쓴다
+        var fine = pts.filter(p => !p.old), coarse = fine.length < 5;
+        if (!coarse) pts = fine;
         if (pts.length < 5) return { fail: "주변에 기준이 될 전주가 부족해 위치를 추정할 수 없습니다." };
 
         // 3) 변환식을 맞추고, 100m 넘게 어긋나는 기준점(오기·좌표 오류)을 빼고 한 번 더 맞춘다
@@ -1152,7 +1187,7 @@
         else kept = pts;
 
         var est = f(g.u, g.v);
-        return { lat: est.lat, lng: est.lng, errM: kept.length >= 10 ? 30 : 70 };
+        return { lat: est.lat, lng: est.lng, errM: (g.old || coarse || kept.length < 10) ? 70 : 30 };
     }
 
     /** 추정 좌표에 주소를 붙여 poleLatLng 모양으로 만든다 */
@@ -1292,16 +1327,21 @@
             }
 
             // ─ (5) 동일 인입주번호 중 가장 가까운 좌표 채택, 없거나 멀면 위치 추정 ─
-            //   참조: 그 행의 주소 좌표 → 내 위치 → 주소 매칭된 것들의 평균
-            var ref = getMyCoord();
-            if (!ref) {
-                var va = newSites.filter(s => s.addrLatLng);
-                if (va.length) {
-                    var sl=0, sg=0;
-                    va.forEach(s => { sl += s.addrLatLng.lat; sg += s.addrLatLng.lng; });
-                    ref = { lat: sl/va.length, lng: sg/va.length };
-                }
+            //   참조: 그 행의 주소 좌표 → 내 위치 → 내 지역
+            //   내 지역이 비었거나 전에 자동으로 잡힌 것이면 이 파일 주소들의 가운데로 잡는다 (직접 정한 내 지역은 그대로)
+            var va = newSites.filter(s => s.addrLatLng);
+            if (va.length && (!myArea || myArea.auto)) {
+                var sl=0, sg=0, cnt={};
+                va.forEach(function(s) {
+                    sl += s.addrLatLng.lat; sg += s.addrLatLng.lng;
+                    var k = s.addrText.split(/\s+/).slice(0, 2).join(' ');
+                    cnt[k] = (cnt[k] || 0) + 1;
+                });
+                var top = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0];
+                myArea = { lat: sl/va.length, lng: sg/va.length, label: top + ' (엑셀 기준)', auto: true };
+                saveSettings();
             }
+            var ref = getMyCoord() || (myArea && { lat: myArea.lat, lng: myArea.lng });
             var estCount = 0;
             for (var si = 0; si < newSites.length; si++) {
                 var site = newSites[si];
@@ -1804,9 +1844,42 @@
     /* ═══════════════════════════════════════════════════════════
        [표시·파일 대화상자 / 휴대폰 목록 시트]
     ═══════════════════════════════════════════════════════════ */
+    /* ═══════════════════════════════════════════════════════════
+       [내 지역] 내 위치를 쓸 수 없을 때(PC 등) 인입주 조회 기준으로 쓰는 저장 위치
+    ═══════════════════════════════════════════════════════════ */
+    function setMyArea(lat, lng) {
+        reverseAddress(new kakao.maps.LatLng(lat, lng), function(addr) {
+            myArea = { lat, lng, label: addr ? addr.split(' ').slice(0, 3).join(' ') : lat.toFixed(4) + ', ' + lng.toFixed(4) };
+            saveSettings();
+            updateAreaUi();
+            toast("내 지역을 저장했습니다: " + myArea.label);
+        });
+    }
+    function updateAreaUi() {
+        $('areaText').textContent = myArea ? myArea.label : '정하지 않음';
+        $('areaClear').hidden = !myArea;
+        var src = getMyCoord() ? '내 위치' : myArea ? '내 지역' : getViewCenter() ? '지도 가운데'
+                : currentSites.some(s => s.addrLatLng || s.poleLatLng) ? '목록 마지막 자리' : '없음';
+        $('refHint').textContent = '인입주 조회 기준: 지금은 ' + src + '. 내 위치, 내 지역, 지도 가운데 순서로 사용';
+    }
+    $('areaMine').onclick = function() {
+        if (!navigator.geolocation) { toast("위치 정보가 지원되지 않는 환경입니다."); return; }
+        toast("내 위치를 확인하고 있습니다.");
+        navigator.geolocation.getCurrentPosition(function(p) { setMyArea(p.coords.latitude, p.coords.longitude); },
+            function() { toast("위치를 가져올 수 없습니다. 지도를 내 지역으로 옮긴 뒤 지도 가운데로를 눌러 주세요."); },
+            { timeout: 10000, maximumAge: 600000 });
+    };
+    $('areaView').onclick = function() {
+        var c = getViewCenter();
+        if (!c) { toast("지도를 더 확대한 뒤 눌러 주세요."); return; }
+        setMyArea(c.lat, c.lng);
+    };
+    $('areaClear').onclick = function() { myArea = null; saveSettings(); updateAreaUi(); };
+
     function openSettings() {
         document.body.classList.remove('list-open');
         $('fileErr').hidden = true;
+        updateAreaUi();
         $('dlgSettings').showModal();
     }
     function isPhone() { return matchMedia('(max-width: 900px)').matches; }
