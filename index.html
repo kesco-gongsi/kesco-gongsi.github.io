@@ -173,7 +173,7 @@
         .settings .ph, .filter-btn { display: none; }
 
         /* ───── 토스트 ───── */
-        #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 10px 14px; border-radius: var(--r-card); background: var(--text); color: #fff; z-index: 3000; box-shadow: 0 6px 24px rgba(10, 30, 60, .25); }
+        #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 10px 14px; border-radius: var(--r-card); background: var(--text); color: #fff; word-break: keep-all; z-index: 3000; box-shadow: 0 6px 24px rgba(10, 30, 60, .25); }
         #toast[hidden] { display: none; }
         #toast button { flex: none; border: 0; background: none; color: var(--blue-200); font-weight: 600; min-height: 32px; }
 
@@ -631,6 +631,7 @@
         var fails = [];
         currentSites.forEach(s => {
             if (!s.addrLatLng && !s.poleLatLng)     fails.push({ ...s, reason:"주소/인입주 모두 인식 불가" });
+            else if (!s.addrLatLng && s.poleLatLng.est && s.addrText !== s.poleLatLng.addrStr) fails.push({ ...s, reason:"주소 미흡 (인입주 추정 위치, 오차 약 " + s.poleLatLng.errM + "m)" });
             else if (!s.addrLatLng && s.poleLatLng && s.addrText !== s.poleLatLng.addrStr) fails.push({ ...s, reason:"주소 미흡 (인입주 대체)" });
         });
         return fails;
@@ -1032,51 +1033,172 @@
         });
     }
 
+    /* ═══════════════════════════════════════════════════════════
+       [인입주 위치 추정] DB에 없는 새 번호를 주변 전주로 계산
+       번호 규칙 (예: 8131R872)
+       └ 1~2자리: 동서 2km 칸, 3~4자리: 남북 2km 칸
+         (100칸마다 되풀이되어 같은 번호가 약 200km 떨어진 곳에 최대 4곳 있다)
+       └ 5자리 영문: 2km 칸을 4×4로 나눈 500m 칸, 위 줄부터 ABEF / CDGH / PQWX / RSYZ
+       └ 6자리: 500m 칸 안에서 동쪽으로 50m 단위, 7자리: 북쪽으로 50m 단위
+       └ 8자리: 일련번호 (위치와 무관)
+       └ 5자리가 숫자인 옛 번호는 규칙이 달라 추정하지 않는다
+       계산: 같은 칸(부족하면 이웃 8칸)의 기존 전주로 "칸 안 위치(m) → 위경도"
+             변환식을 최소제곱으로 맞추고, 새 번호의 칸 안 위치를 넣는다
+    ═══════════════════════════════════════════════════════════ */
+    const POLE_FAR_KM = 30;   // 기준 위치에서 이보다 먼 같은 번호는 다른 지역 것으로 본다
+    var POLE_COL = { A:0,B:1,E:2,F:3, C:0,D:1,G:2,H:3, P:0,Q:1,W:2,X:3, R:0,S:1,Y:2,Z:3 };
+    var POLE_ROW = { A:3,B:3,E:3,F:3, C:2,D:2,G:2,H:2, P:1,Q:1,W:1,X:1, R:0,S:0,Y:0,Z:0 };
+
+    /** 번호 → 2km 칸 번호와 칸 왼쪽 아래에서 잰 위치(m). 규칙에 맞지 않으면 null */
+    function parsePoleGrid(num) {
+        if (!/^\d{4}[A-HP-SW-Z]\d{2}[0-9A-Z]$/.test(num)) return null;
+        var L = num[4];
+        return {
+            gx: +num.slice(0, 2), gy: +num.slice(2, 4),
+            u: POLE_COL[L] * 500 + (+num[5]) * 50 + 25,
+            v: POLE_ROW[L] * 500 + (+num[6]) * 50 + 25
+        };
+    }
+
+    /** 번호대 CSV (0=번호, 1=주소, 2=경도, 3=위도). 한 번 받은 것은 다시 받지 않는다. 없는 번호대는 [] */
+    var poleCsvCache = {};
+    function loadPoleCsv(prefix) {
+        if (!poleCsvCache[prefix]) {
+            poleCsvCache[prefix] = fetch(`https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${prefix}.csv?t=${Date.now()}`)
+                .then(r => r.ok ? r.text() : '')
+                .then(function(text) {
+                    var out = [];
+                    text.trim().split('\n').slice(1).forEach(function(line) {
+                        var cols = line.split(',');
+                        if (cols.length < 4 || !cols[0]) return;
+                        var lng = parseFloat(cols[2]), lat = parseFloat(cols[3]);
+                        if (!isNaN(lat) && !isNaN(lng)) out.push({ num: cols[0].trim().toUpperCase(), addr: (cols[1] || '').trim(), lat, lng });
+                    });
+                    return out;
+                })
+                .catch(function(e) { delete poleCsvCache[prefix]; throw e; });
+        }
+        return poleCsvCache[prefix];
+    }
+
+    /** 기준점들(u, v, lat, lng)에 맞는 변환식. 기준점이 한 줄로 늘어서 풀 수 없으면 null */
+    function fitPoleTransform(pts) {
+        var mu = 0, mv = 0;
+        pts.forEach(p => { mu += p.u; mv += p.v; });
+        mu /= pts.length; mv /= pts.length;
+        var suu = 0, suv = 0, svv = 0, s1 = 0, slat = 0, slng = 0, sulat = 0, svlat = 0, sulng = 0, svlng = 0;
+        pts.forEach(function(p) {
+            var u = p.u - mu, v = p.v - mv;
+            suu += u*u; suv += u*v; svv += v*v;
+            slat += p.lat; slng += p.lng;
+            sulat += u*p.lat; svlat += v*p.lat; sulng += u*p.lng; svlng += v*p.lng;
+        });
+        var det = suu * svv - suv * suv;
+        if (Math.abs(det) < 1e-6 * suu * svv || !det) return null;
+        var n = pts.length;
+        var aLat = (sulat * svv - svlat * suv) / det, bLat = (svlat * suu - sulat * suv) / det;
+        var aLng = (sulng * svv - svlng * suv) / det, bLng = (svlng * suu - sulng * suv) / det;
+        return function(u, v) {
+            return { lat: slat / n + aLat * (u - mu) + bLat * (v - mv),
+                     lng: slng / n + aLng * (u - mu) + bLng * (v - mv) };
+        };
+    }
+
+    /** DB에 없는 번호의 위치 추정. ref: 기준 위치(내 위치나 주소 좌표), 없으면 null
+     *  성공하면 { lat, lng, errM }, 실패하면 { fail: 이유 } */
+    async function estimatePole(num, ref) {
+        var g = parsePoleGrid(num);
+        if (!g) return { fail: "옛 번호 방식이라 위치를 추정할 수 없습니다." };
+
+        // 1) 어느 지역의 칸인지 정한다: 같은 번호대 전주 중 기준 위치에 가까운 무리
+        var own = (await loadPoleCsv(num.slice(0, 4))).filter(r => parsePoleGrid(r.num));
+        var anchor = null;
+        if (ref) {
+            var best = null, bestKm = Infinity;
+            own.forEach(function(r) { var k = getDistance(ref.lat, ref.lng, r.lat, r.lng); if (k < bestKm) { bestKm = k; best = r; } });
+            anchor = (best && bestKm <= POLE_FAR_KM) ? best : ref;   // 근처에 없으면 새로 생긴 칸으로 보고 기준 위치 주변 이웃 칸을 쓴다
+        } else if (own.length) {
+            if (own.some(r => getDistance(own[0].lat, own[0].lng, r.lat, r.lng) > POLE_FAR_KM))
+                return { fail: "같은 번호대가 여러 지역에 있습니다. 내 위치를 켜고 다시 조회해 주세요." };
+            anchor = own[0];
+        } else {
+            return { fail: "주변에 기준이 될 전주가 없습니다. 내 위치를 켜고 다시 조회해 주세요." };
+        }
+
+        // 2) 기준점 모으기: 같은 칸 → 10개 미만이면 이웃 8칸 (칸 안 위치를 2km씩 옮겨 붙인다)
+        var pts = [];
+        function addRows(rows, dx, dy, km) {
+            rows.forEach(function(r) {
+                var p = parsePoleGrid(r.num);
+                if (p && getDistance(anchor.lat, anchor.lng, r.lat, r.lng) <= km)
+                    pts.push({ u: p.u + dx * 2000, v: p.v + dy * 2000, lat: r.lat, lng: r.lng });
+            });
+        }
+        addRows(own, 0, 0, 4);
+        if (pts.length < 10) {
+            var pad = n => String((n + 100) % 100).padStart(2, '0');
+            for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
+                if (!dx && !dy) continue;
+                try { addRows(await loadPoleCsv(pad(g.gx + dx) + pad(g.gy + dy)), dx, dy, 7); } catch(e) {}
+            }
+        }
+        if (pts.length < 5) return { fail: "주변에 기준이 될 전주가 부족해 위치를 추정할 수 없습니다." };
+
+        // 3) 변환식을 맞추고, 100m 넘게 어긋나는 기준점(오기·좌표 오류)을 빼고 한 번 더 맞춘다
+        var f = fitPoleTransform(pts);
+        if (!f) return { fail: "기준 전주 배치가 고르지 않아 위치를 추정할 수 없습니다." };
+        var kept = pts.filter(function(p) { var q = f(p.u, p.v); return getDistance(q.lat, q.lng, p.lat, p.lng) <= 0.1; });
+        if (kept.length >= 5 && kept.length < pts.length) f = fitPoleTransform(kept) || f;
+        else kept = pts;
+
+        var est = f(g.u, g.v);
+        return { lat: est.lat, lng: est.lng, errM: kept.length >= 10 ? 30 : 70 };
+    }
+
+    /** 추정 좌표에 주소를 붙여 poleLatLng 모양으로 만든다 */
+    function estimatedPoleLatLng(est) {
+        return new Promise(function(resolve) {
+            reverseAddress(new kakao.maps.LatLng(est.lat, est.lng), function(addr) {
+                resolve({ lat: est.lat, lng: est.lng, addrStr: addr ? addr + ' (추정)' : '추정 위치', est: true, errM: est.errM });
+            });
+        });
+    }
+
     async function searchPole(poleNum) {
         var existing = currentSites.find(s => s.poleNum === poleNum);
         if (existing && openSiteAnyway(existing)) return;
 
         toast("인입주 " + poleNum + " 검색 중입니다.");
 
-        // 캐시 회피용 timestamp
-        var url = `https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${poleNum.substring(0,4)}.csv?t=${Date.now()}`;
-
         try {
-            var res = await fetch(url);
-            if (!res.ok) { toast("인입주 " + poleNum + " 데이터를 찾지 못했습니다."); return; }
+            var found = (await loadPoleCsv(poleNum.substring(0,4)))
+                .filter(r => r.num === poleNum)
+                .map(r => ({ meshno: r.num, addr: r.addr || "주소 없음", lng: r.lng, lat: r.lat }));
 
-            var lines = (await res.text()).trim().split('\n');
-            var found = [];
-
-            // CSV: 0=인입주번호, 1=주소, 2=경도(lng), 3=위도(lat)
-            for (var i = 1; i < lines.length; i++) {
-                var cols = lines[i].split(',');
-                if (cols[0] && cols[0].trim().toUpperCase() === poleNum) {
-                    var lng = parseFloat(cols[2]), lat = parseFloat(cols[3]);
-                    if (!isNaN(lat) && !isNaN(lng)) {
-                        found.push({ meshno: cols[0].trim(), addr: cols[1] ? cols[1].trim() : "주소 없음", lng, lat });
-                    }
-                }
+            // 다중 결과 → 참조 좌표 기준 최단거리 1건. 그마저 멀면 다른 지역 번호로 보고 추정한다
+            var ref = getReferenceCoord();
+            if (found.length && ref) {
+                found.sort((a,b) => getDistance(ref.lat,ref.lng,a.lat,a.lng) - getDistance(ref.lat,ref.lng,b.lat,b.lng));
+                found = getDistance(ref.lat, ref.lng, found[0].lat, found[0].lng) <= POLE_FAR_KM ? [found[0]] : [];
             }
 
-            if (!found.length) { toast("인입주 번호 " + poleNum + "를 찾지 못했습니다."); return; }
-
-            // 다중 결과 → 참조 좌표 기준 최단거리 1건
-            var ref = getReferenceCoord();
-            if (ref) {
-                found.sort((a,b) => getDistance(ref.lat,ref.lng,a.lat,a.lng) - getDistance(ref.lat,ref.lng,b.lat,b.lng));
-                found = [found[0]];
+            var estLatLng = null;
+            if (!found.length) {
+                var est = await estimatePole(poleNum, ref);
+                if (est.fail) { toast("인입주 " + poleNum + "를 근처 DB에서 찾지 못했습니다. " + est.fail); return; }
+                estLatLng = await estimatedPoleLatLng(est);
+                found = [{ meshno: poleNum, addr: estLatLng.addrStr, lat: est.lat, lng: est.lng }];
             }
 
             found.forEach(function(f) {
                 currentSites.push({
                     id: crypto.randomUUID(),
-                    title: "전주: " + f.meshno,
+                    title: "전주: " + f.meshno + (estLatLng ? " (추정)" : ""),
                     addrText: f.addr,
                     colorCode: 7,
                     poleNum: f.meshno,
                     addrLatLng: null,
-                    poleLatLng: { lat: f.lat, lng: f.lng, addrStr: f.addr },
+                    poleLatLng: estLatLng || { lat: f.lat, lng: f.lng, addrStr: f.addr },
                     isAbsent: false,
                     memo: "인입주 단일 검색 추가"
                 });
@@ -1091,7 +1213,8 @@
             // 카메라 이동
             map.setCenter(new kakao.maps.LatLng(found[0].lat, found[0].lng));
             map.setLevel(2);
-            toast(ref ? "가장 가까운 인입주를 찾았습니다." : "인입주를 찾았습니다.");
+            toast(estLatLng ? "DB에 없는 번호라 위치를 추정했습니다. (오차 약 " + estLatLng.errM + "m)"
+                : ref ? "가장 가까운 인입주를 찾았습니다." : "인입주를 찾았습니다.");
         } catch(e) {
             toast("조회하지 못했습니다. 네트워크를 확인해 주세요.");
         }
@@ -1161,26 +1284,15 @@
 
             for (var i = 0; i < polePrefixes.length; i++) {
                 try {
-                    var r = await fetch(`https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${polePrefixes[i]}.csv?t=${Date.now()}`);
-                    if (r.ok) {
-                        (await r.text()).trim().split('\n').slice(1).forEach(line => {
-                            var cols = line.split(',');
-                            if (cols.length >= 4 && cols[0]) {
-                                var pn  = cols[0].trim().toUpperCase(),
-                                    lng = parseFloat(cols[2]),
-                                    lat = parseFloat(cols[3]);
-                                if (!isNaN(lat) && !isNaN(lng)) {
-                                    if (!poleDict[pn]) poleDict[pn] = [];
-                                    poleDict[pn].push({ lat, lng, addr: cols[1] ? cols[1].trim() : "NDIS 주소 없음" });
-                                }
-                            }
-                        });
-                    }
+                    (await loadPoleCsv(polePrefixes[i])).forEach(function(p) {
+                        if (!poleDict[p.num]) poleDict[p.num] = [];
+                        poleDict[p.num].push({ lat: p.lat, lng: p.lng, addr: p.addr || "NDIS 주소 없음" });
+                    });
                 } catch(e) { /* 일부 실패해도 진행 */ }
             }
 
-            // ─ (5) 동일 인입주번호 중 가장 가까운 좌표 채택 ─
-            //   참조: 내 위치 우선 → 없으면 주소 매칭된 것들의 평균
+            // ─ (5) 동일 인입주번호 중 가장 가까운 좌표 채택, 없거나 멀면 위치 추정 ─
+            //   참조: 그 행의 주소 좌표 → 내 위치 → 주소 매칭된 것들의 평균
             var ref = getMyCoord();
             if (!ref) {
                 var va = newSites.filter(s => s.addrLatLng);
@@ -1190,13 +1302,22 @@
                     ref = { lat: sl/va.length, lng: sg/va.length };
                 }
             }
-            newSites.forEach(site => {
-                if (site.poleNum && poleDict[site.poleNum]?.length) {
-                    var m = poleDict[site.poleNum];
-                    if (ref) m.sort((a,b) => getDistance(ref.lat,ref.lng,a.lat,a.lng) - getDistance(ref.lat,ref.lng,b.lat,b.lng));
+            var estCount = 0;
+            for (var si = 0; si < newSites.length; si++) {
+                var site = newSites[si];
+                if (!site.poleNum) continue;
+                var sref = site.addrLatLng || ref;
+                var m = poleDict[site.poleNum] || [];
+                if (sref) m.sort((a,b) => getDistance(sref.lat,sref.lng,a.lat,a.lng) - getDistance(sref.lat,sref.lng,b.lat,b.lng));
+                if (m.length && (!sref || getDistance(sref.lat, sref.lng, m[0].lat, m[0].lng) <= POLE_FAR_KM)) {
                     site.poleLatLng = { lat: m[0].lat, lng: m[0].lng, addrStr: m[0].addr };
+                    continue;
                 }
-            });
+                try {
+                    var est = await estimatePole(site.poleNum, sref);
+                    if (!est.fail) { site.poleLatLng = await estimatedPoleLatLng(est); estCount++; }
+                } catch(e) { /* 추정 못 하면 실패 목록에 남긴다 */ }
+            }
 
             // ─ (6) 적용 + 화면 핏 ─
             currentSites = newSites;
@@ -1212,7 +1333,7 @@
                 actives.forEach(s => bounds.extend(new kakao.maps.LatLng(s.lat, s.lng)));
                 setTimeout(() => map.setBounds(bounds, 40, 40, 40, 40), 200);
             }
-            toast(actives.length + "건을 지도에 표시했습니다.");
+            toast(actives.length + "건을 지도에 표시했습니다." + (estCount ? " 인입주 " + estCount + "건은 추정 위치입니다." : ""));
         };
         reader.readAsArrayBuffer(file);
     };
@@ -1333,15 +1454,17 @@
        [마커 SVG 생성]
        └ pole(인입주): 다이아몬드 모양 / address(주소): 둥근 핀
        └ 부재: 속이 빈 핀 (색이 아니라 모양으로 구분)
+       └ 추정 인입주: 반투명 + 점선 테두리
     ═══════════════════════════════════════════════════════════ */
-    function buildMarkerSvg(isPole, color, isAbsent, w, h) {
+    function buildMarkerSvg(isPole, color, isAbsent, w, h, isEst) {
         var fill   = isAbsent ? '#ffffff' : color;
-        var stroke = isAbsent ? '#14202e' : '#ffffff';
+        var stroke = isAbsent || isEst ? '#14202e' : '#ffffff';
         var inner  = isAbsent ? '#14202e' : '#ffffff';
         var d = isPole ? 'M6 2h12l5 9-11 18L1 11Z'
                        : 'M12 1C6 1 1.5 5.6 1.5 11.4 1.5 19 12 29 12 29s10.5-10 10.5-17.6C22.5 5.6 18 1 12 1Z';
+        var est = isEst ? ' fill-opacity="0.55" stroke-dasharray="3 2"' : '';
         return `<svg width="${w}" height="${h}" viewBox="0 0 24 30" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">` +
-               `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>` +
+               `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="2"${est}/>` +
                `<circle cx="12" cy="11" r="3.5" fill="${inner}"/></svg>`;
     }
 
@@ -1368,13 +1491,14 @@
             var hasAbsent = group.some(s => s.isAbsent);
             var mColor    = colorMap[first.colorCode] || "#0055AA";
             var isPole    = first.viewMode === 'pole';
+            var isEst     = isPole && !!(first.poleLatLng && first.poleLatLng.est);
 
             // 라벨: 매칭주소 → 원본주소 → 제목 순
             var labelHtml = buildLabelHtml(first.addr || first.addrText || first.title || '');
-            var svgInner  = buildMarkerSvg(isPole, mColor, hasAbsent, MARKER_W, MARKER_H);
+            var svgInner  = buildMarkerSvg(isPole, mColor, hasAbsent, MARKER_W, MARKER_H, isEst);
 
             // 모양이 그대로인 핀은 지난번 마커를 다시 쓴다 (천 개가 넘으면 새로 만드는 데 오래 걸린다)
-            var sig = [first.lat, first.lng, labelHtml, mColor, hasAbsent, isPole].join('|');
+            var sig = [first.lat, first.lng, labelHtml, mColor, hasAbsent, isPole, isEst].join('|');
             if (markerCache[key] && markerCache[key].sig === sig) return markerCache[key].marker;
 
             // 마커 컨테이너 (라벨 + 아이콘)
@@ -1464,7 +1588,8 @@
             var s = r.site, key = coordKey(s.lat, s.lng);
             var li = el('li'), b = el('button', 'row');
             b.setAttribute('aria-current', key === selectedKey);
-            b.insertAdjacentHTML('beforeend', buildMarkerSvg(s.viewMode === 'pole', colorMap[s.colorCode] || "#0055AA", s.isAbsent, 16, 20));
+            b.insertAdjacentHTML('beforeend', buildMarkerSvg(s.viewMode === 'pole', colorMap[s.colorCode] || "#0055AA", s.isAbsent, 16, 20,
+                s.viewMode === 'pole' && !!(s.poleLatLng && s.poleLatLng.est)));
             var t = el('span', 't', s.title);
             if (s.isAbsent) t.append(el('span', 'tag', '부재'));
             b.append(t, el('span', 'd num', r.km == null ? '–' : formatDistance(r.km)), el('span', 'a', s.addr || s.addrText || ''));
@@ -1588,6 +1713,8 @@
             if (item.poleNum) {
                 var p = el('div', 'meta');
                 p.append('인입주 ', el('b', 'num', item.poleNum));
+                if (item.viewMode === 'pole' && item.poleLatLng && item.poleLatLng.est)
+                    p.append(' · DB에 없어 추정한 위치 (오차 약 ' + item.poleLatLng.errM + 'm)');
                 box.append(p);
             }
 
