@@ -118,6 +118,10 @@
         div:has(> .my-location-marker), div:has(> .selected-ring) { pointer-events: none !important; }
         .direction-arrow { position: absolute; top: 0; left: 15px; width: 20px; height: 25px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23EF4444'%3E%3Cpath d='M12 2L22 20L12 17L2 20L12 2Z'/%3E%3C/svg%3E"); background-size: contain; background-repeat: no-repeat; transform-origin: center bottom; z-index: 2; transition: transform 0.1s; }
         .location-dot { position: absolute; top: 15px; left: 15px; width: 20px; height: 20px; background: var(--blue); border: 3px solid #fff; border-radius: 50%; z-index: 3; }
+        /* 확대·축소하는 동안 마커 크기는 그대로 둔다 (핀은 끝, 동그라미는 가운데를 기준으로) */
+        .kz-zooming > div { transform: scale(var(--kz-inv, 1)); transform-origin: 50% 50%; }
+        .kz-zooming > div:has(img) { transform-origin: 50% 100%; }
+        .kz-zooming > div:has(.selected-ring) { transform-origin: 50% 85%; }
 
         /* 마커 위 라벨 */
         .marker-label { position: absolute; left: 50%; top: -2px; transform: translate(-50%, -100%); color: var(--text); font: 600 12px/1.4 var(--font); padding: 0 2px; white-space: nowrap; max-width: 150px; overflow: hidden; text-overflow: ellipsis; pointer-events: none; text-shadow: -1px -1px 0 var(--surface), 0px -1px 0 var(--surface), 1px -1px 0 var(--surface), -1px 0px 0 var(--surface), 1px 0px 0 var(--surface), -1px 1px 0 var(--surface), 0px 1px 0 var(--surface), 1px 1px 0 var(--surface), 0 0 3px var(--surface); }
@@ -735,6 +739,85 @@
        [Kakao Maps 초기화]
        └ kakao.maps.load() 콜백 안에서만 SDK 객체 사용 가능
     ═══════════════════════════════════════════════════════════ */
+    /* 확대·축소하는 동안 카카오 지도는 마커 층을 숨긴다.
+       그동안 지도 그림(타일)이 움직인 만큼 마커 층도 같이 움직여 계속 보이게 한다 */
+    function keepMarkersWhileZooming() {
+        var pane = null, base = null, raf = 0;
+        // 지도 그림 층과 마커 층은 함께 움직이는 상자 안에 나란히 있다. 높이가 0인 것이 마커 층이다
+        function findPane() {
+            var root = $('map').firstElementChild, mover = root && root.firstElementChild;
+            if (!mover) return null;
+            return [].find.call(mover.children, function(c) { return c.style.height === '0px'; }) || null;
+        }
+        // 지도 그림(타일)만 찾는다. 마커 층은 건너뛴다
+        function tiles() {
+            var out = [];
+            [].forEach.call(pane.parentNode.children, function(layer) {
+                if (layer !== pane) out.push.apply(out, layer.getElementsByTagName('img'));
+            });
+            return out;
+        }
+        // 화면 가운데에 가까운 타일 하나를 기준으로 삼는다
+        function pickTile() {
+            var mr = $('map').getBoundingClientRect(), cx = mr.left + mr.width / 2, cy = mr.top + mr.height / 2;
+            var best = null, bestD = Infinity;
+            tiles().forEach(function(img) {
+                var r = img.getBoundingClientRect();
+                if (r.width < 100 || !img.src) return;
+                var d = Math.abs(r.left + r.width / 2 - cx) + Math.abs(r.top + r.height / 2 - cy);
+                if (d < bestD) { bestD = d; best = { src: img.src, r: r }; }
+            });
+            return best;
+        }
+        function findTile(src) {
+            var list = tiles();
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].src !== src) continue;
+                var r = list[i].getBoundingClientRect();
+                if (r.width) return r;
+            }
+            return null;
+        }
+        function frame() {
+            raf = requestAnimationFrame(frame);
+            var r = findTile(base.src);
+            if (!r) return;
+            // 마커 층을 담은 상자도 확대하는 동안 자리를 옮기므로 매번 다시 잰다
+            var s = r.width / base.r.width, p0 = base.p, p1 = pane.parentNode.getBoundingClientRect();
+            var tx = r.left + s * (p0.left - base.r.left) - p1.left;
+            var ty = r.top + s * (p0.top - base.r.top) - p1.top;
+            pane.style.display = 'block';
+            pane.style.transformOrigin = '0 0';
+            pane.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + s + ')';
+            pane.style.setProperty('--kz-inv', 1 / s);
+            pane.classList.add('kz-zooming');
+        }
+        function start() {
+            if (raf) return;
+            pane = findPane();
+            // 마커가 아주 많으면 따라 그리느라 화면이 끊기므로 지도 기본 동작(잠시 숨김)에 맡긴다
+            if (!pane || pane.children.length > 500) return;
+            base = pickTile();
+            if (!base) return;
+            base.p = pane.parentNode.getBoundingClientRect();
+            raf = requestAnimationFrame(frame);
+        }
+        function stop() {
+            cancelAnimationFrame(raf); raf = 0; base = null;
+            if (!pane) return;
+            pane.style.transform = 'translateZ(0px)'; pane.style.transformOrigin = '';
+            pane.classList.remove('kz-zooming');
+        }
+        kakao.maps.event.addListener(map, 'zoom_start', start);
+        kakao.maps.event.addListener(map, 'zoom_changed', stop);
+        kakao.maps.event.addListener(map, 'idle', stop);
+        // 손가락 확대는 손을 뗀 뒤에야 zoom_start가 오므로, 지도가 마커 층을 숨기는 순간을 보고 시작한다
+        var layer = findPane();
+        if (layer) new MutationObserver(function() {
+            if (!raf && layer.style.display === 'none') start();
+        }).observe(layer, { attributes: true, attributeFilter: ['style'] });
+    }
+
     kakao.maps.load(function() {
         // 지도 생성: 전북 지역 중심, 줌레벨 8
         map = new kakao.maps.Map($('map'), {
@@ -755,6 +838,8 @@
 
         // 카드 표시 등으로 지도 영역 크기가 바뀌면 지도도 맞춘다
         new ResizeObserver(function() { map.relayout(); }).observe($('map'));
+
+        keepMarkersWhileZooming();
 
         // 지도 빈공간 클릭 시 선택 해제
         kakao.maps.event.addListener(map, 'click', function() {
